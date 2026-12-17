@@ -2,11 +2,12 @@
 """
 Clip SFX Editor
 Give it a folder of Shorts. For every video it:
+  0. cuts it into its best ~15 s clips that open on the action, with jump cuts over dead space (a 55 s video gives up to 3),
   1. puts a hype, over-promising title as high up as possible for max(2.5 s, 1/6 of the clip),
   2. listens for sound effects already in the clip and leaves those spots alone,
-  3. adds a meme sound effect on a caption when the moment fits (Sonnet decides),
-     otherwise a ding when that caption appears,
-  4. adds a like + subscribe end card (same for every video),
+  3. adds a meme sound effect on a caption or a visual moment when it really fits (Sonnet decides),
+  4. plays a background sound (Ocean piano by default, --bed to change) softly under every clip (it ducks when the video gets loud),
+  5. adds a like + subscribe end card (same for every video),
 and zips everything into edited-clips.zip.
 
 Usage:  python3 editor.py ~/Downloads/clips
@@ -115,7 +116,11 @@ def load_library():
         lib[key] = {**e, "path": path}
     ding = {**cfg["ding"], "path": ensure("ding", cfg["ding"])}
     endsfx = ensure("like_subscribe_bell", cfg["end_card"])
-    return lib, ding, endsfx
+    bed = None
+    if cfg.get("bed", {}).get("sound") in lib:
+        key = cfg["bed"]["sound"]
+        bed = {"key": key, "path": lib[key]["path"], "under_db": cfg["bed"].get("under_db", 9.0)}
+    return lib, ding, endsfx, bed
 
 
 # --------------------------------------------------------------------------- audio analysis
@@ -268,6 +273,9 @@ def find_transients(y, clip_mel, speech):
 # --------------------------------------------------------------------------- transcription
 
 _WHISPER = None
+HALLUCINATIONS = {"thank you for watching", "thanks for watching", "thank you", "thank you so much for watching", "please subscribe",
+                  "subscribe to my channel", "like and subscribe", "you", "bye", "thank you very much", "see you next time",
+                  "thanks for watching and see you next time", "please like and subscribe"}
 
 
 def transcribe(audio, model_size):
@@ -279,9 +287,12 @@ def transcribe(audio, model_size):
         _WHISPER = WhisperModel(model_size, device="cpu", compute_type="int8")
     if len(audio) < SR * 0.3:
         return []
-    segments, _ = _WHISPER.transcribe(audio, word_timestamps=True, vad_filter=True)
+    segments, _ = _WHISPER.transcribe(audio, word_timestamps=True, vad_filter=False, condition_on_previous_text=False, language=os.environ.get("CLIP_LANGUAGE", "en"))
     words = []
     for seg in segments:
+        said = re.sub(r"[^a-z ]+", "", seg.text.lower()).strip()
+        if said in HALLUCINATIONS or (seg.no_speech_prob > 0.6 and seg.avg_logprob < -0.7):
+            continue  # Whisper makes these up on music / crowd noise
         for w in seg.words or []:
             txt = w.word.strip()
             if txt:
@@ -336,7 +347,10 @@ def norm_tokens(s):
 
 
 def caption_events(path, info, words, fps=4):
-    """When does a new burned-in caption appear? Uses OCR, keeps text that matches the speech."""
+    """When does a new burned-in caption appear?
+    Pass 1 finds where this video's captions sit (text that matches the speech); pass 2 takes every text in
+    that band at that size, so signs, shirt prints and logos elsewhere are ignored, and captions whose words the
+    speech model missed still count."""
     w = 540
     h = even(info["height"] * w / info["width"])
     r = run(["ffmpeg", "-v", "error", "-i", str(path), "-vf", f"fps={fps},scale={w}:{h}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
@@ -345,35 +359,77 @@ def caption_events(path, info, words, fps=4):
     frames = frames[: n * w * h * 3].reshape(n, h, w, 3)
     vocab = {t for x in words for t in norm_tokens(x["w"])}
 
-    def is_caption(text, top, height):
-        if height < 0.018 or not (0.15 < top < 0.92):
-            return False
+    def speech_match(text):
         toks = [t for t in norm_tokens(text) if len(t) > 1]
         if not toks:
-            return False
-        if not vocab:
-            return height > 0.025  # no speech: any big text counts
-        hit = sum(1 for t in toks if t in vocab or difflib.get_close_matches(t, vocab, 1, 0.75))
-        return hit / len(toks) >= 0.5
+            return 0.0
+        return sum(1 for t in toks if t in vocab or difflib.get_close_matches(t, vocab, 1, 0.8)) / len(toks)
 
-    events, prev, empty = [], "", 0
+    ocr, tops = [], []
     for i in range(n):
-        items = [it for it in ocr_frame(Image.fromarray(frames[i])) if it[1] >= 0.3 and is_caption(it[0], it[2], it[3])]
-        cap = " ".join(it[0] for it in sorted(items, key=lambda it: it[2])).strip()
-        if not cap:
-            empty += 1
-            if empty >= 2:
-                prev = ""
+        all_items = [it for it in ocr_frame(Image.fromarray(frames[i])) if it[1] >= 0.3 and it[3] >= 0.012]
+        tops.append([it for it in all_items if it[2] < 0.3])
+        ocr.append([it for it in all_items if 0.12 < it[2] < 0.92])
+    top_text = find_top_text(tops, fps)
+    if not vocab:
+        return [], top_text  # no speech means no captions to sync to; big text is a logo or a title, not a caption
+    # pass 1: where do speech-matching texts sit?
+    anchors = [(it[2] + it[3] / 2, it[3]) for items in ocr for it in items if speech_match(it[0]) >= 0.99 and len(norm_tokens(it[0])) <= 6]
+    if len(anchors) < 3:
+        return [], top_text
+    cy = float(np.median([a for a, _ in anchors]))
+    ch = float(np.median([b for _, b in anchors]))
+
+    def in_band(it):
+        return abs(it[2] + it[3] / 2 - cy) <= max(0.06, ch * 2.5) and 0.6 * ch <= it[3] <= 1.7 * ch and len(norm_tokens(it[0])) <= 7
+
+    def similar(a, b):
+        return difflib.SequenceMatcher(None, a.lower(), b.lower()).ratio() >= 0.7
+
+    seen = []
+    for i, items in enumerate(ocr):
+        cap = " ".join(it[0] for it in sorted((it for it in items if in_band(it)), key=lambda it: it[2])).strip()
+        if cap and any(len(t) > 1 or t.isdigit() for t in norm_tokens(cap)):
+            seen.append((i / fps, cap))
+
+    events = []
+    for k, (t, cap) in enumerate(seen):
+        recent = [c for tt, c in seen[max(0, k - 3):k] if t - tt <= 1.0]
+        if any(similar(cap, c) for c in recent):
+            continue  # same caption still on screen (or an OCR misread of it)
+        first = (norm_tokens(cap) or [""])[0]
+        near = [x for x in words if t - 0.4 <= x["s"] <= t + 0.1]
+        match = next((x for x in near if first and first in norm_tokens(x["w"])), None)
+        events.append({"time": round(match["s"] if match else max(0.0, t - 0.12), 2), "text": cap})
+    if len(seen) > 6 and len(events) <= 2 and all(similar(c, seen[0][1]) for _, c in seen):
+        return [], top_text  # one text the whole time: a watermark, not captions
+    return events, top_text
+
+
+def find_top_text(tops, fps):
+    """The source's own opening title near the top: text that is there from the first second and stays put.
+    Returns how far down it reaches and when it disappears (signs that come and go are ignored)."""
+    runs = {}
+    for i, items in enumerate(tops):
+        for it in items:
+            key = " ".join(norm_tokens(it[0]))
+            if len(key) >= 4:
+                runs.setdefault(key, []).append((i / fps, it[2] + it[3]))
+    best = None
+    for key, hits in runs.items():
+        hits.sort()
+        if hits[0][0] > 1.0:
+            continue  # not there at the start: a sign in the shot
+        end, bottom = hits[0][0], hits[0][1]
+        for t, b in hits[1:]:
+            if t - end > 0.6:
+                break  # gone: the title is over
+            end, bottom = t, max(bottom, b)
+        if end - hits[0][0] < 0.9 or bottom > 0.3:
             continue
-        empty = 0
-        if difflib.SequenceMatcher(None, cap.lower(), prev.lower()).ratio() < 0.75:
-            t = i / fps
-            first = (norm_tokens(cap) or [""])[0]
-            near = [x for x in words if t - 0.4 <= x["s"] <= t + 0.1]
-            match = next((x for x in near if first and first in norm_tokens(x["w"])), None)
-            events.append({"time": round(match["s"] if match else max(0.0, t - 0.12), 2), "text": cap})
-        prev = cap
-    return events
+        until = end + 1 / fps
+        best = {"until": until, "bottom": bottom} if best is None else {"until": max(best["until"], until), "bottom": max(best["bottom"], bottom)}
+    return best
 
 
 def transcript_events(words):
@@ -391,8 +447,19 @@ def transcript_events(words):
 
 # --------------------------------------------------------------------------- Sonnet
 
+CLIP_MIN, CLIP_TARGET, CLIP_MAX = 13.0, 15.0, 16.0
+USE_DINGS = False  # --dings turns the ding-on-every-caption back on
 
-def frames_for_ai(path, dur, count=6):
+
+def max_clips(dur):
+    """How many ~15 s clips a source can give: 55 s -> up to 3."""
+    if dur <= CLIP_MAX + 3:
+        return 1
+    return max(1, min(4, int(dur // 15)))
+
+
+def frames_for_ai(path, dur):
+    count = int(min(16, max(6, round(dur))))  # about 1 frame a second, 6 to 16 frames
     imgs = []
     for k in range(count):
         t = dur * (k + 0.5) / count
@@ -404,57 +471,76 @@ def frames_for_ai(path, dur, count=6):
 
 PLAN_TOOL = {
     "name": "edit_plan",
-    "description": "The edit plan for this Short.",
+    "description": "Which parts of the source become Shorts, and how each one is edited.",
     "input_schema": {
         "type": "object",
         "properties": {
-            "title": {"type": "string", "description": "Hook title at the top. 3-7 words, ALL CAPS, no emojis, no hashtags."},
-            "title_color": {"type": "string", "enum": ["#FFFFFF", "#FFE600", "#2BFF5A", "#FF2D2D", "#2DE2FF"]},
-            "existing_top_text": {"type": "boolean", "description": "True if the source video already has its own text in the top 20% of the frame."},
-            "captions": {
+            "clips": {
                 "type": "array",
-                "description": "One entry per caption event id.",
+                "description": "The best ~15 second clips from the source, in time order, not overlapping.",
                 "items": {
                     "type": "object",
-                    "properties": {"id": {"type": "integer"}, "sfx": {"type": "string"}},
-                    "required": ["id", "sfx"],
+                    "properties": {
+                        "parts": {
+                            "type": "array",
+                            "description": "The pieces of the source this clip keeps, in order (source seconds). Jump cuts between them remove dead space. Together about 15 s (13-16).",
+                            "items": {"type": "object", "properties": {"start": {"type": "number"}, "end": {"type": "number"}}, "required": ["start", "end"]},
+                        },
+                        "why": {"type": "string", "description": "one line: why this part is engaging"},
+                        "title": {"type": "string", "description": "Hook title at the top. 3-7 words, ALL CAPS, no emojis, no hashtags."},
+                        "title_color": {"type": "string", "enum": ["#FFFFFF", "#FFE600", "#2BFF5A", "#FF2D2D", "#2DE2FF"]},
+                        "existing_top_text": {"type": "boolean", "description": "True if the source already has its own text in the top 20% of the frame."},
+                        "captions": {
+                            "type": "array",
+                            "description": "One entry per caption event id that falls inside this clip.",
+                            "items": {"type": "object", "properties": {"id": {"type": "integer"}, "sfx": {"type": "string"}}, "required": ["id", "sfx"]},
+                        },
+                        "moments": {
+                            "type": "array",
+                            "description": "Meme sounds for visual moments (source seconds). Main tool when there are no captions; otherwise at most 2.",
+                            "items": {"type": "object", "properties": {"time": {"type": "number"}, "sfx": {"type": "string"}}, "required": ["time", "sfx"]},
+                        },
+                    },
+                    "required": ["parts", "why", "title", "title_color", "existing_top_text", "captions", "moments"],
                 },
-            },
-            "extra": {
-                "type": "array",
-                "description": "At most 2 meme sounds for clear moments with no caption (a fall, a hit). Usually empty.",
-                "items": {
-                    "type": "object",
-                    "properties": {"time": {"type": "number"}, "sfx": {"type": "string"}},
-                    "required": ["time", "sfx"],
-                },
-            },
+            }
         },
-        "required": ["title", "title_color", "existing_top_text", "captions", "extra"],
+        "required": ["clips"],
     },
 }
 
-SYSTEM = """You edit viral streamer clips for YouTube Shorts / TikTok, like the biggest clipping channels.
-You get frames from the clip, the transcript with times, every caption event (when a new caption pops on screen),
-the sound effects the clipper ALREADY put in, and a library of meme sound effects.
+SYSTEM = """You edit viral streamer / IRL clips for YouTube Shorts and TikTok, like the biggest clipping channels.
+You get frames from the source (with times), the transcript with times, every caption event (when a new burned-in
+caption pops on screen), sound effects the clipper ALREADY put in, other loud sounds already in the audio, and a
+library of meme sound effects. A soft piano bed plays under every clip automatically; you don't place it.
 
-1. TITLE: write a super engaging, over-promising hook that sits at the top for the first seconds.
-   Say what is ABOUT to happen (e.g. "HE DID NOT EXPECT THIS", "SPEED GETS COOKED BY A ROBOT"), not a dry description.
-   3-7 words, ALL CAPS, no emojis, no hashtags. Hype it up, but it must still match what happens in the clip.
-2. CAPTIONS: for each caption event pick exactly one value for "sfx":
-   - a library key, ONLY when the moment clearly fits that sound's "use" (a sus line -> taco_bell_bong or among_us_sus,
+1. CLIPS: make up to `max_clips` clips of about 15 seconds (13-16), only from genuinely engaging material.
+   - HOOK IMMEDIATELY: the first frame of a clip is already the action (the lick, the slap, the line that starts the
+     chaos). No walking up, no setup, no intro.
+   - JUMP CUTS: a clip is a list of `parts`. Cut out dead space inside it: after a beat lands keep a short moment
+     (about 0.5 s) of reaction, then cut straight to the next beat. Example: end of the lick, half a second, cut to the wipe.
+   - End right after the payoff or the best reaction. Drop weak endings, even if that means fewer clips.
+   - Parts are in source order and clips never overlap. A source shorter than 13 s stays one clip (still cut dead space).
+2. TITLE (one per clip): a super engaging, over-promising hook that says what is ABOUT to happen
+   (e.g. "HE DID NOT EXPECT THIS", "HE HACKED THE WALMART INTERCOM"), not a dry description.
+   3-7 words, ALL CAPS, no emojis, no hashtags. Hype it up, but it must match what happens in that clip.
+3. CAPTIONS: for each caption event inside the clip pick exactly one "sfx":
+   - a library key ONLY when the moment clearly fits that sound's "use" (sus line -> taco_bell_bong or among_us_sus,
      a fall -> metal_pipe, a roast -> emotional_damage, a dumb move -> bruh, rizz -> rizz, shock -> vine_boom...).
-     Be selective: about one meme sound every 4-6 seconds at most, never the same one more than twice per clip.
-   - "ding" when no meme sound fits. This is the normal choice.
-   - "none" if the event is within 0.7 s of a sound effect that is already in the clip.
-3. EXTRA: only for an obvious visual moment between captions that deserves a meme sound. Usually [].
-Return your answer with the edit_plan tool."""
+     About one meme sound every 3-5 seconds at most, never the same one more than twice in a clip.
+   - "none" when no meme sound clearly fits. This is the normal choice: most captions get no sound.
+     Also "none" if the event is within 0.7 s of a sound that is already in the clip.
+   Caption ids and moment times are in SOURCE seconds; only events inside your parts are used.
+4. MOMENTS: meme sounds timed to what you SEE (someone gets touched, slapped, falls, reacts, turns to the camera).
+   If the clip has no caption events, this is how it gets its sounds: 2-4 well-timed meme sounds. Time each one to the
+   exact moment in the frames. Don't put one on top of a loud sound that is already there.
+Return the plan with the edit_plan tool."""
 
 
 def plan_with_sonnet(client, model, path, info, words, events, existing, transients, lib):
     payload = {
         "duration": round(info["duration"], 2),
-        "title_shows_until": round(title_duration(info["duration"]), 2),
+        "max_clips": max_clips(info["duration"]),
         "transcript": [[x["w"], x["s"]] for x in words],
         "caption_events": [{"id": i, "time": e["time"], "text": e["text"]} for i, e in enumerate(events)],
         "sound_effects_already_in_clip": existing,
@@ -470,14 +556,13 @@ def plan_with_sonnet(client, model, path, info, words, events, existing, transie
         try:
             msg = client.messages.create(
                 model=model,
-                max_tokens=2000,
+                max_tokens=3000,
                 system=SYSTEM,
                 tools=[PLAN_TOOL],
                 tool_choice={"type": "tool", "name": "edit_plan"},
                 messages=[{"role": "user", "content": content}],
             )
-            block = next(b for b in msg.content if b.type == "tool_use")
-            return block.input
+            return next(b for b in msg.content if b.type == "tool_use").input
         except Exception as err:  # rate limits, overload
             if attempt == 3:
                 raise
@@ -486,8 +571,64 @@ def plan_with_sonnet(client, model, path, info, words, events, existing, transie
             time.sleep(wait)
 
 
-def fallback_plan(events):
-    return {"title": "WAIT FOR IT...", "title_color": "#FFE600", "existing_top_text": False, "captions": [{"id": i, "sfx": "ding"} for i in range(len(events))], "extra": []}
+def fallback_plan(info, events):
+    """No AI: even ~15 s pieces, generic title, dings."""
+    d = info["duration"]
+    n = max_clips(d)
+    clips = []
+    for k in range(n):
+        st = k * (d / n)
+        en = min(d, st + CLIP_TARGET)
+        clips.append({"parts": [{"start": st, "end": en}], "why": "auto", "title": "WAIT FOR IT...", "title_color": "#FFE600", "existing_top_text": False,
+                      "captions": [], "moments": []})
+    return {"clips": clips}
+
+
+def clean_clips(plan, duration):
+    """Parts in order, inside the source, merged when touching; total 13-16 s; clips never overlap."""
+    out, used_until = [], 0.0
+    for c in plan.get("clips", []):
+        raw = c.get("parts") or [{"start": c.get("start", 0), "end": c.get("end", duration)}]
+        parts = []
+        for p in sorted(raw, key=lambda p: float(p["start"])):
+            st, en = max(0.0, float(p["start"])), min(duration, float(p["end"]))
+            st = max(st, used_until, parts[-1][1] if parts else 0.0)
+            if en - st < 0.3:
+                continue
+            if parts and st - parts[-1][1] < 0.15:  # basically continuous: merge
+                parts[-1][1] = en
+            else:
+                parts.append([st, en])
+        if not parts:
+            continue
+        total = sum(e - s for s, e in parts)
+        while total > CLIP_MAX + 0.01 and parts:  # too long: trim from the end
+            cut = min(total - CLIP_MAX, parts[-1][1] - parts[-1][0])
+            parts[-1][1] -= cut
+            total -= cut
+            if parts[-1][1] - parts[-1][0] < 0.3:
+                total -= parts[-1][1] - parts[-1][0]
+                parts.pop()
+        need = min(CLIP_MIN, duration - parts[0][0])
+        if total < need:  # too short: let the last part run on
+            parts[-1][1] = min(duration, parts[-1][1] + (need - total))
+            total = sum(e - s for s, e in parts)
+        if total < min(CLIP_MIN, duration) * 0.6:
+            continue
+        used_until = parts[-1][1]
+        out.append({**c, "parts": [[round(s, 2), round(e, 2)] for s, e in parts], "start": round(parts[0][0], 2), "end": round(parts[-1][1], 2),
+                    "length": round(total, 2)})
+    return out[: max_clips(duration)]
+
+
+def to_clip_time(clip, t):
+    """Source seconds -> seconds in the cut clip (None if that moment was cut out)."""
+    acc = 0.0
+    for s, e in clip["parts"]:
+        if s <= t < e:
+            return acc + (t - s)
+        acc += e - s
+    return None
 
 
 # --------------------------------------------------------------------------- deciding the final sound list
@@ -500,36 +641,50 @@ def sound_len(path, _cache={}):
     return _cache[path]
 
 
-def build_cues(plan, events, existing, transients, lib, ding, duration):
-    """Turn the plan into timed sounds, enforcing the rules no matter what the model said."""
-    busy = [(h["time"] - 0.7, h["time"] + 0.7) for h in existing] + [(t - 0.35, t + 0.35) for t in transients]
+def build_cues(clip, events, existing, transients, lib, ding):
+    """Timed sounds for one clip (clip time), enforcing the rules whatever the model said."""
+    length = clip["length"]
+    busy = []
+    for h in existing:
+        t = to_clip_time(clip, h["time"])
+        if t is not None:
+            busy.append((t - 0.7, t + 0.7))
+    for x in transients:
+        t = to_clip_time(clip, x)
+        if t is not None:
+            busy.append((t - 0.35, t + 0.35))
 
     def free(t):
         return not any(a <= t <= b for a, b in busy)
 
+    by_id = {c["id"]: c["sfx"] for c in clip.get("captions", [])}
     wanted = []
-    by_id = {c["id"]: c["sfx"] for c in plan.get("captions", [])}
     for i, e in enumerate(events):
-        wanted.append((e["time"], by_id.get(i, "ding")))
-    for x in plan.get("extra", [])[:2]:
-        wanted.append((float(x["time"]), x["sfx"]))
+        t = to_clip_time(clip, e["time"])
+        if t is not None:
+            wanted.append((t, by_id.get(i, "ding")))
+    for m in clip.get("moments", [])[:4]:
+        t = to_clip_time(clip, float(m["time"]))
+        if t is not None:
+            wanted.append((t, m["sfx"]))
     wanted.sort()
 
-    cues, used, meme_until, last_ding = [], {}, -1.0, -9.0
+    cues, used, meme_until, last_ding, last_meme = [], {}, -1.0, -9.0, -9.0
     for t, key in wanted:
-        if t < 0 or t > duration - 0.1 or key == "none" or not free(t):
+        if t < 0 or t > length - 0.2 or key == "none" or not free(t):
             continue
-        if key in lib and used.get(key, 0) < 2:
+        if key in lib and used.get(key, 0) < 2 and t - last_meme >= 1.2:
             e = lib[key]
-            length = min(sound_len(e["path"]), e.get("max", 3.0))
-            cues.append({"time": round(t, 2), "sfx": key, "path": e["path"], "volume": e.get("volume", 0.8), "max": length})
+            dur = min(sound_len(e["path"]), e.get("max", 3.0))
+            cues.append({"time": round(t, 2), "sfx": key, "path": e["path"], "volume": e.get("volume", 0.8), "max": dur})
             used[key] = used.get(key, 0) + 1
-            meme_until = t + min(length, 1.5)
+            meme_until, last_meme = t + min(dur, 1.5), t
             continue
-        # ding (also the fallback for unknown keys or overused sounds)
+        if key in lib or not USE_DINGS:
+            continue  # no dings (unless --dings), and a meme sound that broke the rules is just skipped
         if t < meme_until or t - last_ding < 0.45:
             continue
-        cues.append({"time": round(t, 2), "sfx": "ding", "path": ding["path"], "volume": ding.get("volume", 0.45), "max": ding.get("max", 0.9)})
+        cues.append({"time": round(t, 2), "sfx": "ding", "path": ding["path"], "volume": ding.get("volume", 0.6), "max": ding.get("max", 0.9)})
         last_ding = t
     return cues
 
@@ -555,7 +710,7 @@ def wrap(draw, text, font, max_w):
     return lines
 
 
-def render_title(text, color, W, H, band, out):
+def render_title(text, color, W, H, band, out, band_to=0.0):
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     size = int(W * 0.078)
@@ -569,7 +724,10 @@ def render_title(text, color, W, H, band, out):
     line_h = int(size * 1.15)
     top = int(H * 0.045)  # as high as possible while clear of the app's top bar
     if band:
-        d.rectangle([0, 0, W, top + line_h * len(lines) + int(size * 0.35)], fill=(0, 0, 0, 255))
+        block_bottom = top + line_h * len(lines) + int(size * 0.35)
+        bottom = max(block_bottom, int((band_to + 0.015) * H))
+        d.rectangle([0, 0, W, bottom], fill=(0, 0, 0, 255))
+        top += max(0, (bottom - block_bottom) // 2)  # center our title in the band
     shadow = max(2, round(size * 0.05))
     for i, line in enumerate(lines):
         y = top + i * line_h
@@ -639,36 +797,89 @@ def make_end_card(endsfx, vine_boom, out, W=1080, H=1920, dur=3.0):
 # --------------------------------------------------------------------------- render
 
 
-def render(path, info, plan, cues, end_card, out, work):
+def loudness_db(y):
+    """Average loudness of the louder half of the audio (ignores silent gaps)."""
+    if not len(y):
+        return -30.0
+    w = int(SR * 0.4)
+    blocks = [np.sqrt(np.mean(y[i:i + w] ** 2)) for i in range(0, len(y) - w + 1, w)] or [np.sqrt(np.mean(y ** 2))]
+    top = sorted(blocks)[len(blocks) // 2:]
+    return float(20 * np.log10(np.mean(top) + 1e-9))
+
+
+def bed_gain(bed, src_db):
+    """Piano sits `under_db` below the clip's own loudness: always audible, never on top."""
+    if bed.get("level_db") is None:
+        bed["level_db"] = loudness_db(decode_audio(bed["path"]))
+    target = (src_db if src_db is not None else -18.0) - bed.get("under_db", 9.0)
+    target = min(target, -20.0)  # never louder than this, even on a loud clip
+    return float(np.clip(10 ** ((target - bed["level_db"]) / 20), 0.03, 1.0))
+
+
+def render(path, info, clip, cues, end_card, bed, out, work):
     W = even(min(info["width"], 1080))
     H = even(info["height"] * W / info["width"])
-    D = info["duration"]
+    D = clip["length"]
     td = title_duration(D)
+    old_title = info.get("top_text")
+    band_to = 0.0
+    if old_title:
+        until = to_clip_time(clip, old_title["until"])
+        if until is None:  # the old title ends inside a cut: it is gone from the first kept frame after that
+            until = sum(pe - ps for ps, pe in clip["parts"] if ps < old_title["until"])
+        if until > 0.05:
+            td = min(D, max(td, until + 0.2))
+            band_to = old_title["bottom"]
     title_png = work / "title.png"
-    render_title(plan["title"].upper(), plan.get("title_color", "#FFFFFF"), W, H, plan.get("existing_top_text", False), title_png)
+    render_title(clip["title"].upper(), clip.get("title_color", "#FFFFFF"), W, H, bool(band_to) or clip.get("existing_top_text", False), title_png, band_to)
 
-    args = ["ffmpeg", "-v", "error", "-y", "-i", str(path), "-loop", "1", "-framerate", str(FPS), "-t", f"{td:.2f}", "-i", str(title_png), "-i", str(end_card)]
+    args = ["ffmpeg", "-v", "error", "-y", "-i", str(path),
+            "-loop", "1", "-framerate", str(FPS), "-t", f"{td:.2f}", "-i", str(title_png),
+            "-i", str(end_card)]
+    first_cue = 3
+    if bed:
+        args += ["-stream_loop", "-1", "-i", str(bed["path"])]
+        first_cue = 4
     for c in cues:
         args += ["-i", str(c["path"])]
     fit = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={FPS},format=yuv420p"
-    fc = [
-        f"[0:v]{fit},setpts=PTS-STARTPTS[base]",
+    fmt = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+    # jump cuts: keep only the parts, back to back (tiny audio fades so the cuts don't click)
+    fc, cat = [], ""
+    for i, (ps, pe) in enumerate(clip["parts"]):
+        fc.append(f"[0:v]trim={ps:.3f}:{pe:.3f},setpts=PTS-STARTPTS[pv{i}]")
+        if info["has_audio"]:
+            fc.append(f"[0:a]atrim={ps:.3f}:{pe:.3f},asetpts=PTS-STARTPTS,afade=t=in:d=0.012,afade=t=out:st={max(0, pe - ps - 0.015):.3f}:d=0.015[pa{i}]")
+        else:
+            fc.append(f"anullsrc=r=48000:cl=stereo,atrim=0:{pe - ps:.3f}[pa{i}]")
+        cat += f"[pv{i}][pa{i}]"
+    fc.append(f"{cat}concat=n={len(clip['parts'])}:v=1:a=1[cutv][cuta]")
+    fc += [
+        f"[cutv]{fit},setpts=PTS-STARTPTS[base]",
         f"[1:v]format=rgba,fade=t=in:st=0:d=0.12:alpha=1,fade=t=out:st={max(0, td - 0.25):.2f}:d=0.25:alpha=1[ttl]",
         "[base][ttl]overlay=0:0:eof_action=pass:format=auto,format=yuv420p[v0]",
-        (f"[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,apad,atrim=0:{D:.3f},asetpts=PTS-STARTPTS[orig]"
-         if info["has_audio"] else f"anullsrc=r=48000:cl=stereo,atrim=0:{D:.3f}[orig]"),
+        f"[cuta]{fmt},apad,atrim=0:{D:.3f},asetpts=PTS-STARTPTS[orig]",
     ]
-    mix = ["[orig]"]
+    mix = []
+    if bed:
+        # piano under the whole clip; it ducks when the video gets loud so the real sound stays on top
+        fc.append("[orig]asplit=2[orig1][key]")
+        gain = bed_gain(bed, clip.get("src_db"))
+        fc.append(f"[3:a]{fmt},atrim=0:{D:.3f},asetpts=PTS-STARTPTS,volume={gain:.3f},"
+                  f"afade=t=in:st=0:d=0.4,afade=t=out:st={max(0, D - 0.6):.2f}:d=0.6[bedraw]")
+        # dips only for real peaks (a slap, a shout), not for steady crowd noise
+        fc.append("[bedraw][key]sidechaincompress=threshold=0.25:ratio=3:attack=10:release=400:makeup=1[bed]")
+        mix += ["[orig1]", "[bed]"]
+    else:
+        mix.append("[orig]")
     for i, c in enumerate(cues):
         ms = int(c["time"] * 1000)
-        fade_st = max(0, c["max"] - 0.12)
-        fc.append(f"[{3 + i}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                  f"silenceremove=start_periods=1:start_threshold=-45dB,asetpts=PTS-STARTPTS,atrim=0:{c['max']:.2f},"
-                  f"afade=t=out:st={fade_st:.2f}:d=0.12,volume={c['volume']},adelay={ms}|{ms}[s{i}]")
+        fc.append(f"[{first_cue + i}:a]{fmt},silenceremove=start_periods=1:start_threshold=-45dB,asetpts=PTS-STARTPTS,"
+                  f"atrim=0:{c['max']:.2f},afade=t=out:st={max(0, c['max'] - 0.12):.2f}:d=0.12,volume={c['volume']},adelay={ms}|{ms}[s{i}]")
         mix.append(f"[s{i}]")
     fc.append(f"{''.join(mix)}amix=inputs={len(mix)}:normalize=0:duration=first,alimiter=limit=0.95,atrim=0:{D:.3f}[a0]")
     fc.append(f"[2:v]{fit}[v1]")
-    fc.append("[2:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[a1]")
+    fc.append(f"[2:a]{fmt}[a1]")
     fc.append("[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]")
     args += ["-filter_complex", ";".join(fc), "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(out)]
@@ -680,18 +891,38 @@ def render(path, info, plan, cues, end_card, out, work):
 # --------------------------------------------------------------------------- main
 
 
+def analyze(path, whisper, templates):
+    info = probe(path)
+    audio = decode_audio(path) if info["has_audio"] else np.zeros(0, np.float32)
+    words = transcribe(audio, whisper) if len(audio) else []
+    speech = [(x["s"], x["e"]) for x in words]
+    mel = mel_spec(audio) if len(audio) else np.zeros((N_MELS, 0), np.float32)
+    existing = find_known_sfx(audio, templates) if len(audio) else []
+    transients = find_transients(audio, mel, speech) if mel.shape[1] else []
+    events, top_text = caption_events(path, info, words)
+    info["top_text"] = top_text
+    source = "on-screen captions"
+    if len(events) < 2 and len(words) >= 4:
+        events, source = transcript_events(words), "speech (no captions read)"
+    return info, words, events, existing, transients, source
+
+
 def main():
     load_env()
-    ap = argparse.ArgumentParser(description="Add a hook title, meme sound effects / dings and a like+subscribe end card to every Short in a folder.")
+    ap = argparse.ArgumentParser(description="Cut every Short in a folder into its best ~15 s clips (jump cuts, instant hook), add a hook title, meme sounds / dings, a piano bed and a like+subscribe end card.")
     ap.add_argument("folder", help="folder with your clips")
     ap.add_argument("--out", help="where to put edited-clips.zip (default: next to the folder)")
     ap.add_argument("--model", default=os.environ.get("CLIP_MODEL", "claude-sonnet-5-5"), help="Claude model (default claude-sonnet-5-5)")
     ap.add_argument("--whisper", default="small", help="speech model size: base, small, medium (default small)")
-    ap.add_argument("--no-ai", action="store_true", help="skip Sonnet: generic title and dings only (for testing)")
+    ap.add_argument("--no-ai", action="store_true", help="skip Sonnet: even cuts, generic title, dings only (for testing)")
     ap.add_argument("--redo", action="store_true", help="re-edit videos that were already done")
     ap.add_argument("--limit", type=int, help="only do the first N videos (try a few first)")
+    ap.add_argument("--dings", action="store_true", help="also put a ding on every caption that gets no meme sound")
+    ap.add_argument("--bed", help="background sound under every clip, e.g. ocean_piano or let_me_know; 'none' for no background")
     a = ap.parse_args()
 
+    global USE_DINGS
+    USE_DINGS = a.dings
     folder = Path(a.folder).expanduser().resolve()
     videos = sorted(p for p in folder.iterdir() if p.suffix.lower() in VIDEO_EXT and not p.name.startswith("."))
     if a.limit:
@@ -705,55 +936,65 @@ def main():
     client = None
     if not a.no_ai:
         if not os.environ.get("ANTHROPIC_API_KEY"):
-            sys.exit("Missing ANTHROPIC_API_KEY. Run ./setup.sh again, or add it to the .env file. (Or use --no-ai to test.)")
+            sys.exit("Missing ANTHROPIC_API_KEY. Run setup.sh again, or add it to the .env file. (Or use --no-ai to test.)")
         import anthropic
 
         client = anthropic.Anthropic()
 
     log(f"Found {len(videos)} videos in {folder}")
-    lib, ding, endsfx = load_library()
+    lib, ding, endsfx, bed = load_library()
+    if a.bed:
+        if a.bed.lower() == "none":
+            bed = None
+        elif a.bed in lib:
+            bed = {"key": a.bed, "path": lib[a.bed]["path"], "under_db": (bed or {}).get("under_db", 7.0)}
+        else:
+            sys.exit(f"--bed: no sound called {a.bed} in sounds.json")
+    sfx_lib = {k: v for k, v in lib.items() if not bed or k != bed["key"]}  # the bed plays anyway; don't offer it as a hit
     templates = sfx_templates(lib)
     end_card = make_end_card(endsfx, lib["vine_boom"]["path"], HERE / "sounds" / "end_card.mp4")
 
     report = []
     started = time.time()
     for n, path in enumerate(videos, 1):
-        out = out_dir / f"{path.stem}.mp4"
         log(f"\n[{n}/{len(videos)}] {path.name}")
-        if out.exists() and not a.redo:
+        if list(out_dir.glob(f"{glob_escape(path.stem)}_*.mp4")) and not a.redo:
             log("  already done, skipping (use --redo to redo)")
             continue
-        work = Path(tempfile.mkdtemp(prefix="clipsfx-"))
         try:
-            info = probe(path)
-            audio = decode_audio(path) if info["has_audio"] else np.zeros(0, np.float32)
-            words = transcribe(audio, a.whisper) if len(audio) else []
-            speech = [(x["s"], x["e"]) for x in words]
-            mel = mel_spec(audio) if len(audio) else np.zeros((N_MELS, 0), np.float32)
-            existing = find_known_sfx(audio, templates) if len(audio) else []
-            transients = find_transients(audio, mel, speech) if mel.shape[1] else []
-            events = caption_events(path, info, words)
-            source = "on-screen captions"
-            if len(events) < 2 and words:
-                events, source = transcript_events(words), "speech (no captions read)"
-            log(f"  {len(words)} words, {len(events)} caption events from {source}, "
+            info, words, events, existing, transients, source = analyze(path, a.whisper, templates)
+            log(f"  {info['duration']:.1f}s, {len(words)} words, {len(events)} caption events from {source}, "
                 f"{len(existing)} known SFX already in ({', '.join(h['sound'] for h in existing) or 'none'}), {len(transients)} other loud sounds")
-            plan = fallback_plan(events) if a.no_ai else plan_with_sonnet(client, a.model, path, info, words, events, existing, transients, lib)
-            cues = build_cues(plan, events, existing, transients, lib, ding, info["duration"])
-            memes = [c["sfx"] for c in cues if c["sfx"] != "ding"]
-            log(f'  title: "{plan["title"]}"  |  {len(cues) - len(memes)} dings, meme SFX: {", ".join(memes) or "none"}')
-            render(path, info, plan, cues, end_card, out, work)
-            log(f"  saved {out.name}")
-            report.append({"video": path.name, "title": plan["title"], "dings": len(cues) - len(memes), "meme_sfx": " ".join(f"{c['sfx']}@{c['time']}s" for c in cues if c["sfx"] != "ding"),
-                           "already_had": " ".join(f"{h['sound']}@{h['time']}s" for h in existing)})
+            plan = fallback_plan(info, events) if a.no_ai else plan_with_sonnet(client, a.model, path, info, words, events, existing, transients, sfx_lib)
+            clips = clean_clips(plan, info["duration"])
+            if not clips:
+                raise RuntimeError("no usable clips in the plan")
+            for k, clip in enumerate(clips, 1):
+                work = Path(tempfile.mkdtemp(prefix="clipsfx-"))
+                try:
+                    if bed:
+                        full = decode_audio(path) if info["has_audio"] else np.zeros(0, np.float32)
+                        seg = np.concatenate([full[int(ps * SR):int(pe * SR)] for ps, pe in clip["parts"]]) if len(full) else full
+                        clip["src_db"] = loudness_db(seg) if len(seg) else None
+                    cues = build_cues(clip, events, existing, transients, sfx_lib, ding)
+                    memes = [f"{c['sfx']}@{c['time']}s" for c in cues if c["sfx"] != "ding"]  # dings only with --dings
+                    out = out_dir / f"{path.stem}_{k}.mp4"
+                    cuts = " + ".join(f"{ps:.1f}-{pe:.1f}" for ps, pe in clip["parts"])
+                    log(f"  clip {k}: {cuts}s ({clip['length']:.1f}s)  \"{clip['title']}\"  |  "
+                        f"{len(cues) - len(memes)} dings, meme SFX: {', '.join(memes) or 'none'}")
+                    render(path, info, clip, cues, end_card, bed, out, work)
+                    report.append({"video": path.name, "clip": out.name, "from": clip["start"], "to": clip["end"], "parts": cuts, "title": clip["title"],
+                                   "why": clip.get("why", ""), "dings": len(cues) - len(memes), "meme_sfx": " ".join(memes),
+                                   "already_had": " ".join(f"{h['sound']}@{h['time']}s" for h in existing)})
+                finally:
+                    shutil.rmtree(work, ignore_errors=True)
         except Exception as err:
             log(f"  FAILED: {err}")
-            report.append({"video": path.name, "title": "FAILED", "dings": 0, "meme_sfx": str(err)[:200], "already_had": ""})
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
+            report.append({"video": path.name, "clip": "", "from": "", "to": "", "parts": "", "title": "FAILED", "why": str(err)[:200], "dings": 0, "meme_sfx": "", "already_had": ""})
 
+    fields = ["video", "clip", "from", "to", "parts", "title", "why", "dings", "meme_sfx", "already_had"]
     with open(out_dir / "report.csv", "w", newline="") as fh:
-        wr = csv.DictWriter(fh, fieldnames=["video", "title", "dings", "meme_sfx", "already_had"])
+        wr = csv.DictWriter(fh, fieldnames=fields)
         wr.writeheader()
         wr.writerows(report)
     edited = sorted(out_dir.glob("*.mp4"))
@@ -761,8 +1002,11 @@ def main():
         for p in edited:
             z.write(p, f"edited-clips/{p.name}")
         z.write(out_dir / "report.csv", "edited-clips/report.csv")
-    mins = (time.time() - started) / 60
-    log(f"\nDone in {mins:.1f} min. {len(edited)} edited videos zipped to:\n  {zip_path}")
+    log(f"\nDone in {(time.time() - started) / 60:.1f} min. {len(edited)} edited clips zipped to:\n  {zip_path}")
+
+
+def glob_escape(s):
+    return re.sub(r"([\[\]*?])", r"[\1]", s)
 
 
 if __name__ == "__main__":

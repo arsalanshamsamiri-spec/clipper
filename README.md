@@ -2,11 +2,13 @@
 
 Point it at a folder of Shorts. For every video it:
 
-1. **Hook title** at the very top: a hype, over-promising line written by Claude Sonnet, in Komika Axis with a black border. It shows for 1/6 of the clip, and never less than 2.5 seconds.
-2. **Listens first.** It fingerprints the audio to find meme sounds the original clipper already added (vine boom, bruh, bell...), plus other loud non-speech hits, and leaves those moments alone.
-3. **Sound effects on captions.** It reads the burned-in captions (on-screen text recognition, matched against the speech). For each new caption, Sonnet picks a meme sound if the moment really fits (sus line → bell, fall → metal pipe, roast → emotional damage...). Otherwise that caption gets a **ding**.
-4. **Like + subscribe end card**, the same on every video: the pointer taps LIKE, then SUBSCRIBE, with a click, a vine boom and the bell.
-5. Puts everything in **edited-clips.zip**, next to your folder, with a `report.csv` showing the title and sounds used for each video.
+1. **Cuts it into ~15 s clips.** Each clip opens right on the action, and jump cuts remove the dead space between beats. A 55 s video gives up to 3 clips. Sonnet picks the parts and skips weak endings.
+2. **Hook title** at the very top: a hype, over-promising line from Claude Sonnet, in Komika Axis with a black border. If the video already has its own title up there, the new one covers it until it's gone.
+3. **Listens first.** It fingerprints the audio to find meme sounds the clipper already used (vine boom, bruh, bell...), plus other loud hits, and doesn't stack sounds on top of them.
+4. **Meme sounds where they fit.** It reads the burned-in captions and transcribes the speech, and Sonnet looks at the frames. Sounds go on the moments that deserve one: sus line → bell, fall → metal pipe, roast → emotional damage. Everything else gets no added sound. Add `--dings` for a ding on every other caption.
+5. **Background sound** under every clip: the Ocean piano by default, or `--bed let_me_know`. It's set 7 dB under the clip's own sound, so it never covers the real audio.
+6. **Like + subscribe end card**, the same on every clip.
+7. Puts everything in **edited-clips.zip**, next to your folder, with a `report.csv` listing each clip's parts, title and sounds.
 
 ## Setup (once)
 
@@ -32,7 +34,9 @@ Edited videos go in `clips-edited/`, and the zip goes at `~/Downloads/edited-cli
 - `--limit N`: only the first N videos
 - `--whisper medium`: more accurate speech recognition, but slower. The default is `small`.
 - `--model claude-sonnet-5-5`: which Claude model to use
-- `--no-ai`: no Sonnet, so a generic title and dings only (for testing)
+- `--bed let_me_know`: a different background sound (any name in `sounds.json`), or `--bed none` for no background
+- `--dings`: put a ding on every caption that gets no meme sound
+- `--no-ai`: no Sonnet, so even cuts and a generic title (for testing)
 
 ## Sound library
 
@@ -56,5 +60,5 @@ Added sounds are saved in `sounds/` and marked `"local": true` in `sounds.json`.
 
 ## Notes
 - The first run downloads the speech model, about 500 MB.
-- Speed is roughly 20–40 seconds per Short on an Apple Silicon Mac, so about 20–40 minutes for 50.
-- Sonnet sees 6 frames plus the transcript per video, which costs a few cents per video.
+- Speed is roughly 30–60 seconds per source video on an Apple Silicon Mac, so about 30–50 minutes for 50.
+- Sonnet sees about one frame per second (6 to 16 frames) plus the transcript per video, which costs a few cents per video.

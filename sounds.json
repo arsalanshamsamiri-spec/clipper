@@ -188,5 +188,10 @@
   },
   "end_card": {
     "file": "youtube-subscribe-and-like-bell-sound.mp3"
+  },
+  "bed": {
+    "sound": "ocean_piano",
+    "under_db": 7.0,
+    "_note": "plays under every clip, this many dB quieter than the clip's own sound (lower number = louder piano). Set sound to null to turn it off."
   }
 }
