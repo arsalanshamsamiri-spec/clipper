@@ -1,8 +1,0 @@
-# Netlify hosts the website (all editing runs in the visitor's browser).
-# The Claude connector and /api/render need Vercel; see README.
-[build]
-  command = "npm run build"
-  publish = "dist"
-
-[build.environment]
-  NODE_VERSION = "22"

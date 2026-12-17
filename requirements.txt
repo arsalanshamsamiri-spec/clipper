@@ -1,0 +1,8 @@
+anthropic>=0.70
+faster-whisper>=1.1
+numpy
+pillow
+scipy
+rapidocr-onnxruntime
+ocrmac; sys_platform == "darwin"
+yt-dlp

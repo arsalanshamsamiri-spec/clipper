@@ -1,0 +1,4 @@
+.venv/
+.env
+sounds/
+__pycache__/

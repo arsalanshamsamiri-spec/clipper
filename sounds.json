@@ -1,0 +1,192 @@
+{
+  "_note": "Meme sound library. 'use' is what Sonnet reads when picking. Entries with 'file' download from MyInstants on first run; entries with \"local\": true are sounds you added with add_sound.py (kept in sounds/).",
+  "source": "https://www.myinstants.com/media/sounds/",
+  "sounds": {
+    "vine_boom": {
+      "file": "vine-boom.mp3",
+      "use": "shock, big reveal, a punchline landing, a crazy statement",
+      "volume": 0.9
+    },
+    "bruh": {
+      "file": "bruh-sound-effect_WstdzdM.mp3",
+      "use": "someone does or says something dumb",
+      "volume": 0.9
+    },
+    "taco_bell_bong": {
+      "file": "taco-bell-bong-meme-mp3.mp3",
+      "use": "awkward, weird or sus statement; cringe pause",
+      "volume": 0.8
+    },
+    "among_us_sus": {
+      "file": "among-us-role-reveal-sound-effect.mp3",
+      "use": "someone acting sus, suspicious or caught",
+      "volume": 0.7,
+      "max": 2.5
+    },
+    "metal_pipe": {
+      "file": "metal-pipe-falling-sound-effect.mp3",
+      "use": "someone falls, crashes, gets hit, drops something",
+      "volume": 0.7,
+      "max": 2.0
+    },
+    "mlg_airhorn": {
+      "file": "mlg-airhorn.mp3",
+      "use": "huge win, insane play, hype moment",
+      "volume": 0.6,
+      "max": 2.0
+    },
+    "sad_violin": {
+      "file": "meme-violin-sad-violin.mp3",
+      "use": "sad moment, someone takes an L, loses",
+      "volume": 0.6,
+      "max": 3.0
+    },
+    "record_scratch": {
+      "file": "record-scratch-clean.mp3",
+      "use": "sudden stop, 'wait what', something unexpected interrupts",
+      "volume": 0.8
+    },
+    "emotional_damage": {
+      "file": "emotional-damage-meme.mp3",
+      "use": "a roast or insult lands hard",
+      "volume": 0.8,
+      "max": 2.0
+    },
+    "huh_cat": {
+      "file": "huh-cat-meme.mp3",
+      "use": "confusion, something makes no sense",
+      "volume": 0.8
+    },
+    "anime_wow": {
+      "file": "anime-wow-sound-effect.mp3",
+      "use": "impressed, something cool or pretty",
+      "volume": 0.7,
+      "max": 2.0
+    },
+    "rizz": {
+      "file": "rizz-sound-effect.mp3",
+      "use": "flirting, smooth line, rizz",
+      "volume": 0.8
+    },
+    "dun_dun_dun": {
+      "file": "dun-dun-dun-sound-effect-brass_8nFBccR.mp3",
+      "use": "dramatic reveal, bad news, ominous",
+      "volume": 0.6,
+      "max": 2.5
+    },
+    "ba_dum_tss": {
+      "file": "joke-sound-effect-ba-dum-tss.mp3",
+      "use": "a corny or bad joke",
+      "volume": 0.7,
+      "max": 2.0
+    },
+    "crickets": {
+      "file": "awkward-silence-crickets-chirping-meme.mp3",
+      "use": "a joke flops, awkward silence",
+      "volume": 0.7,
+      "max": 2.5
+    },
+    "fbi_open_up": {
+      "file": "fbi-open-up-sfx.mp3",
+      "use": "creepy, illegal-sounding or way-too-far comment",
+      "volume": 0.8
+    },
+    "spongebob_boowomp": {
+      "file": "spongebob-boowomp.mp3",
+      "use": "small fail, disappointment",
+      "volume": 0.8
+    },
+    "windows_error": {
+      "file": "erro_5kzwjlL.mp3",
+      "use": "a mistake, glitch, something goes wrong",
+      "volume": 0.8
+    },
+    "augh": {
+      "file": "auuuuuuugh.mp3",
+      "use": "pain, frustration, despair",
+      "volume": 0.7,
+      "max": 2.0
+    },
+    "bonk": {
+      "file": "bonk-meme.mp3",
+      "use": "someone gets hit or smacked",
+      "volume": 0.9
+    },
+    "fahh": {
+      "file": "fahhh_KcgAXfs.mp3",
+      "use": "shocked frustration, 'oh no'",
+      "volume": 0.8,
+      "max": 2.0
+    },
+    "owen_wilson_wow": {
+      "file": "wao.mp3",
+      "use": "amazed, wow moment",
+      "volume": 0.9
+    },
+    "crowd_gasp": {
+      "file": "gasp_SJHmiqB.mp3",
+      "use": "shocking statement or action",
+      "volume": 0.8
+    },
+    "laugh_track": {
+      "file": "sitcom-laughing-1.mp3",
+      "use": "a genuinely funny moment or joke lands",
+      "volume": 0.6,
+      "max": 2.5
+    },
+    "sheesh": {
+      "file": "original-sheesh.mp3",
+      "use": "impressive flex, hot take",
+      "volume": 0.8,
+      "max": 2.0
+    },
+    "hehe_boi": {
+      "file": "hehe-boi.mp3",
+      "use": "sneaky or mischievous",
+      "volume": 0.8
+    },
+    "mission_failed": {
+      "file": "mission-failed-well-get-em-next-time-sound-effect-zxhixnbk.mp3",
+      "use": "an attempt fails",
+      "volume": 0.8,
+      "max": 2.5
+    },
+    "anime_ahh": {
+      "file": "anime-ahh.mp3",
+      "use": "embarrassed, flustered",
+      "volume": 0.8
+    },
+    "oh_hell_nah": {
+      "file": "oh-my-god-bro-oh-hell-nah-man.mp3",
+      "use": "outrageous moment, 'nah'",
+      "volume": 0.8,
+      "max": 2.5
+    },
+    "let_me_know": {
+      "file": "let-me-know.mp3",
+      "use": "questionable or unhinged decision, cringe moment that leaves people speechless",
+      "volume": 0.7,
+      "max": 4.0
+    },
+    "sad_piano": {
+      "file": "sad-piano.mp3",
+      "use": "sad, pathetic or lonely moment; someone fails or gets rejected",
+      "volume": 0.6,
+      "max": 3.5
+    },
+    "ocean_piano": {
+      "file": "ocean-meme.mp3",
+      "use": "emotional, lonely or ironic-sad moment; someone staring into space or realizing they messed up",
+      "volume": 0.6,
+      "max": 5.0
+    }
+  },
+  "ding": {
+    "file": "ding-sound-effect_2.mp3",
+    "volume": 0.6,
+    "max": 0.9
+  },
+  "end_card": {
+    "file": "youtube-subscribe-and-like-bell-sound.mp3"
+  }
+}
