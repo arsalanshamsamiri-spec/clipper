@@ -449,6 +449,7 @@ def transcript_events(words):
 
 CLIP_MIN, CLIP_TARGET, CLIP_MAX = 13.0, 15.0, 16.0
 USE_DINGS = False  # --dings turns the ding-on-every-caption back on
+MAIN_GAIN = 1.25  # the clip's own audio, about +2 dB, so the piano and sound effects sit further behind it
 
 
 def max_clips(dur):
@@ -858,7 +859,7 @@ def render(path, info, clip, cues, end_card, bed, out, work):
         f"[cutv]{fit},setpts=PTS-STARTPTS[base]",
         f"[1:v]format=rgba,fade=t=in:st=0:d=0.12:alpha=1,fade=t=out:st={max(0, td - 0.25):.2f}:d=0.25:alpha=1[ttl]",
         "[base][ttl]overlay=0:0:eof_action=pass:format=auto,format=yuv420p[v0]",
-        f"[cuta]{fmt},apad,atrim=0:{D:.3f},asetpts=PTS-STARTPTS[orig]",
+        f"[cuta]{fmt},apad,atrim=0:{D:.3f},asetpts=PTS-STARTPTS,volume={MAIN_GAIN}[orig]",  # clip's own sound a bit louder
     ]
     mix = []
     if bed:
