@@ -918,6 +918,8 @@ def main():
     ap.add_argument("--no-ai", action="store_true", help="skip Sonnet: even cuts, generic title, dings only (for testing)")
     ap.add_argument("--redo", action="store_true", help="re-edit videos that were already done")
     ap.add_argument("--limit", type=int, help="only do the first N videos (try a few first)")
+    ap.add_argument("--analyze", action="store_true", help="only analyze: write <name>.analysis.json and a timed frame grid <name>.frames.jpg per video into the output folder (for planning without the API)")
+    ap.add_argument("--plan", help="JSON file {video file name: edit plan} to render instead of asking Sonnet (same shape as the edit_plan tool; \"clips\": [] skips a video)")
     ap.add_argument("--dings", action="store_true", help="also put a ding on every caption that gets no meme sound")
     ap.add_argument("--bed", help="background sound under every clip, e.g. ocean_piano or let_me_know; 'none' for no background")
     a = ap.parse_args()
@@ -934,8 +936,9 @@ def main():
     out_dir.mkdir(exist_ok=True)
     zip_path = Path(a.out).expanduser() if a.out else folder.parent / "edited-clips.zip"
 
+    plans = json.loads(Path(a.plan).expanduser().read_text()) if a.plan else None
     client = None
-    if not a.no_ai:
+    if not a.no_ai and not a.analyze and plans is None:
         if not os.environ.get("ANTHROPIC_API_KEY"):
             sys.exit("Missing ANTHROPIC_API_KEY. Run setup.sh again, or add it to the .env file. (Or use --no-ai to test.)")
         import anthropic
@@ -966,7 +969,23 @@ def main():
             info, words, events, existing, transients, source = analyze(path, a.whisper, templates)
             log(f"  {info['duration']:.1f}s, {len(words)} words, {len(events)} caption events from {source}, "
                 f"{len(existing)} known SFX already in ({', '.join(h['sound'] for h in existing) or 'none'}), {len(transients)} other loud sounds")
-            plan = fallback_plan(info, events) if a.no_ai else plan_with_sonnet(client, a.model, path, info, words, events, existing, transients, sfx_lib)
+            if a.analyze:
+                write_analysis(path, out_dir, info, words, events, existing, transients, sfx_lib)
+                log(f"  analysis saved: {path.stem}.analysis.json + {path.stem}.frames.jpg")
+                continue
+            if plans is not None:
+                plan = plans.get(path.name)
+                if plan is None:
+                    log("  no plan for this video in --plan, skipping")
+                    continue
+                if not plan.get("clips"):
+                    log(f"  skipped by plan: {plan.get('why', 'no postable clip')}")
+                    report.append({"video": path.name, "clip": "", "from": "", "to": "", "parts": "", "title": "SKIPPED", "why": plan.get("why", ""), "dings": 0, "meme_sfx": "", "already_had": ""})
+                    continue
+            elif a.no_ai:
+                plan = fallback_plan(info, events)
+            else:
+                plan = plan_with_sonnet(client, a.model, path, info, words, events, existing, transients, sfx_lib)
             clips = clean_clips(plan, info["duration"])
             if not clips:
                 raise RuntimeError("no usable clips in the plan")
@@ -998,12 +1017,33 @@ def main():
         wr = csv.DictWriter(fh, fieldnames=fields)
         wr.writeheader()
         wr.writerows(report)
+    if a.analyze:
+        log(f"\nAnalysis written to {out_dir}")
+        return
     edited = sorted(out_dir.glob("*.mp4"))
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as z:
         for p in edited:
             z.write(p, f"edited-clips/{p.name}")
         z.write(out_dir / "report.csv", "edited-clips/report.csv")
     log(f"\nDone in {(time.time() - started) / 60:.1f} min. {len(edited)} edited clips zipped to:\n  {zip_path}")
+
+
+def write_analysis(path, out_dir, info, words, events, existing, transients, lib):
+    """Everything a planner needs, without the API: data JSON + a timed frame grid (2 frames/s)."""
+    data = {
+        "video": path.name, "duration": round(info["duration"], 2), "max_clips": max_clips(info["duration"]),
+        "old_title_at_top": info.get("top_text"),
+        "transcript": [[x["w"], x["s"]] for x in words],
+        "caption_events": [{"id": i, "time": float(e["time"]), "text": e["text"]} for i, e in enumerate(events)],
+        "sound_effects_already_in_clip": existing, "other_loud_sounds_already_in_clip": [float(t) for t in transients],
+        "library": {k: v["use"] for k, v in lib.items()},
+        "plan_rules": SYSTEM,
+    }
+    (out_dir / f"{path.stem}.analysis.json").write_text(json.dumps(data, indent=1))
+    font = str(FONT).replace(":", "\\:")
+    run(["ffmpeg", "-v", "error", "-y", "-i", str(path), "-vf",
+         f"fps=2,scale=150:-2,drawtext=fontfile={font}:text='%{{pts\\:hms}}':fontsize=15:fontcolor=yellow:borderw=2:x=3:y=3,tile=10x{max(1, int(info['duration'] * 2 // 10 + 1))}",
+         "-frames:v", "1", "-q:v", "4", str(out_dir / f"{path.stem}.frames.jpg")])
 
 
 def glob_escape(s):
