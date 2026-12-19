@@ -857,7 +857,7 @@ def render(path, info, clip, cues, end_card, bed, out, work):
     fc.append(f"{cat}concat=n={len(clip['parts'])}:v=1:a=1[cutv][cuta]")
     fc += [
         f"[cutv]{fit},setpts=PTS-STARTPTS[base]",
-        f"[1:v]format=rgba,fade=t=in:st=0:d=0.12:alpha=1,fade=t=out:st={max(0, td - 0.25):.2f}:d=0.25:alpha=1[ttl]",
+        f"[1:v]format=rgba,{'' if (band_to or clip.get('existing_top_text')) else 'fade=t=in:st=0:d=0.12:alpha=1,'}fade=t=out:st={max(0, td - 0.25):.2f}:d=0.25:alpha=1[ttl]",
         "[base][ttl]overlay=0:0:eof_action=pass:format=auto,format=yuv420p[v0]",
         f"[cuta]{fmt},apad,atrim=0:{D:.3f},asetpts=PTS-STARTPTS,volume={MAIN_GAIN}[orig]",  # clip's own sound a bit louder
     ]
